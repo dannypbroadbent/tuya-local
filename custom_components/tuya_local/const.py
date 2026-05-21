@@ -1,5 +1,7 @@
 DOMAIN = "tuya_local"
 DATA_STORE = "store"
+DATA_CLOUD_DEVICES_CACHE = "cloud_devices_cache"
+CLOUD_DEVICES_CACHE_TTL = 3600
 
 CONF_DEVICE_ID = "device_id"
 CONF_LOCAL_KEY = "local_key"
