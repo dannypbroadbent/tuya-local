@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from collections import OrderedDict
 from typing import Any
 
@@ -45,6 +46,10 @@ from .helpers.device_config import get_config
 from .helpers.log import log_json
 
 _LOGGER = logging.getLogger(__name__)
+
+# Config flow connection tests should fail fast; normal runtime uses longer timeouts.
+_CONFIG_FLOW_SOCKET_TIMEOUT = 3
+_CONFIG_FLOW_PAUSE_SECONDS = 1
 DEVICE_DETAILS_URL = (
     "https://github.com/make-all/tuya-local/blob/main/DEVICE_DETAILS.md"
     "#finding-your-device-id-and-local-key"
@@ -368,7 +373,11 @@ class ConfigFlowHandler(ConfigFlow, domain=DOMAIN):
             proto = user_input.get(CONF_PROTOCOL_VERSION)
             if proto != "auto":
                 user_input[CONF_PROTOCOL_VERSION] = float(proto)
-            self.device = await async_test_connection(user_input, self.hass)
+            self.device = await async_test_connection(
+                user_input,
+                self.hass,
+                cloud_device=self.__cloud_device,
+            )
             if self.device:
                 self.data = user_input
                 # If auto mode found a working protocol, save it so future
@@ -445,7 +454,15 @@ class ConfigFlowHandler(ConfigFlow, domain=DOMAIN):
         best_matching_type = None
         best_matching_key = None
 
-        for dev_type in await self.device.async_possible_types():
+        t0 = time.monotonic()
+        possible_types = await self.device.async_possible_types()
+        _LOGGER.info(
+            "Device type detection: %d candidate configs (%.1fs)",
+            len(possible_types),
+            time.monotonic() - t0,
+        )
+
+        for dev_type in possible_types:
             q = dev_type.match_quality(
                 self.device._get_cached_state(),
                 self.device._product_ids,
@@ -482,22 +499,6 @@ class ConfigFlowHandler(ConfigFlow, domain=DOMAIN):
                 _LOGGER.warning(
                     "Local product id differs from cloud: %s",
                     self.__cloud_device.get("local_product_id"),
-                )
-            try:
-                self.init_cloud()
-                model = await self.cloud.async_get_datamodel(
-                    self.__cloud_device.get("id"),
-                )
-                if model:
-                    _LOGGER.warning(
-                        "Partial cloud device spec:\n%s",
-                        log_json(model),
-                    )
-            except Exception as e:
-                _LOGGER.warning(
-                    "Unable to fetch data model from cloud: %s %s",
-                    type(e).__name__,
-                    e,
                 )
         _LOGGER.warning(
             "Device matches %s with quality of %d%%. LOCAL DPS: %s",
@@ -640,49 +641,74 @@ def create_test_device(hass: HomeAssistant, config: dict):
     return device
 
 
-async def async_test_connection(config: dict, hass: HomeAssistant):
+def _configure_config_flow_test_device(device, config: dict) -> None:
+    """Use shorter timeouts and fewer retries during setup connection tests."""
+    device._api.set_socketTimeout(_CONFIG_FLOW_SOCKET_TIMEOUT)
+    if device._api.parent:
+        device._api.parent.set_socketTimeout(_CONFIG_FLOW_SOCKET_TIMEOUT)
+    if config.get(CONF_PROTOCOL_VERSION) != "auto":
+        device._SINGLE_PROTO_CONNECTION_ATTEMPTS = 1
+
+
+def _protocols_to_try(config: dict, cloud_device: dict[str, Any] | None) -> list:
+    if config.get(CONF_PROTOCOL_VERSION) != "auto":
+        return [config[CONF_PROTOCOL_VERSION]]
+
+    protocols = list(API_PROTOCOL_VERSIONS)
+    if cloud_device and cloud_device.get("version"):
+        try:
+            preferred = float(cloud_device["version"])
+        except (TypeError, ValueError):
+            preferred = None
+        if preferred in protocols:
+            protocols.remove(preferred)
+            protocols.insert(0, preferred)
+    return protocols
+
+
+async def async_test_connection(
+    config: dict,
+    hass: HomeAssistant,
+    cloud_device: dict[str, Any] | None = None,
+):
     domain_data = hass.data.get(DOMAIN)
     existing = domain_data.get(get_device_id(config)) if domain_data else None
     if existing and existing.get("device"):
         _LOGGER.info("Pausing existing device to test new connection parameters")
         existing["device"].pause()
-        await asyncio.sleep(5)
+        await asyncio.sleep(_CONFIG_FLOW_PAUSE_SECONDS)
 
     retval = None
+    t0 = time.monotonic()
 
-    if config.get(CONF_PROTOCOL_VERSION) == "auto":
-        # Test each protocol with a fresh device object. Reusing one device
-        # object across protocol rotations causes 3.4/3.5 handshakes to fail:
-        # the shared tinytuya object carries stale internal state from the
-        # prior connection attempts.
-        for proto in API_PROTOCOL_VERSIONS:
-            proto_config = {**config, CONF_PROTOCOL_VERSION: proto}
-            device = None
-            try:
-                device = await hass.async_add_executor_job(
-                    create_test_device, hass, proto_config
-                )
-                await device.async_refresh()
-                if device.has_returned_state:
-                    retval = device
-                    break
-            except Exception as e:
-                _LOGGER.debug("Protocol %s test failed with %s %s", proto, type(e), e)
-            if device is not None:
-                device._api.set_socketPersistent(False)
-                if device._api.parent:
-                    device._api.parent.set_socketPersistent(False)
-    else:
+    # Test each protocol with a fresh device object. Reusing one device object
+    # across protocol rotations causes 3.4/3.5 handshakes to fail: the shared
+    # tinytuya object carries stale internal state from the prior connection
+    # attempts.
+    for proto in _protocols_to_try(config, cloud_device):
+        proto_config = {**config, CONF_PROTOCOL_VERSION: proto}
+        device = None
         try:
             device = await hass.async_add_executor_job(
-                create_test_device,
-                hass,
-                config,
+                create_test_device, hass, proto_config
             )
+            _configure_config_flow_test_device(device, proto_config)
             await device.async_refresh()
-            retval = device if device.has_returned_state else None
+            if device.has_returned_state:
+                retval = device
+                break
         except Exception as e:
-            _LOGGER.warning("Connection test failed with %s %s", type(e), e)
+            _LOGGER.debug("Protocol %s test failed with %s %s", proto, type(e), e)
+        if device is not None:
+            device._api.set_socketPersistent(False)
+            if device._api.parent:
+                device._api.parent.set_socketPersistent(False)
+
+    _LOGGER.info(
+        "Config flow connection test %s in %.1fs",
+        "succeeded" if retval else "failed",
+        time.monotonic() - t0,
+    )
 
     if existing and existing.get("device"):
         _LOGGER.info("Restarting device after test")

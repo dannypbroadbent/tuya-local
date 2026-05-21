@@ -3,6 +3,7 @@ Config parser for Tuya Local devices.
 """
 
 import logging
+import re
 from base64 import b64decode, b64encode
 from collections.abc import Sequence
 from datetime import datetime
@@ -1162,10 +1163,61 @@ def available_configs():
             yield direntry.name
 
 
+_PRODUCT_INDEX: dict[str, list[str]] | None = None
+_PRODUCT_ID_LINE = re.compile(r"^\s+-\s+id:\s*(\S+)\s*$")
+
+
+def _product_index() -> dict[str, list[str]]:
+    """Map Tuya product id to device config filenames (built once per process)."""
+    global _PRODUCT_INDEX
+    if _PRODUCT_INDEX is not None:
+        return _PRODUCT_INDEX
+
+    index: dict[str, list[str]] = {}
+    _CONFIG_DIR = dirname(config_dir.__file__)
+    for cfg in available_configs():
+        filename = join(_CONFIG_DIR, cfg)
+        in_products = False
+        try:
+            with open(filename, encoding="utf-8") as config_file:
+                for line in config_file:
+                    if line.startswith("products:"):
+                        in_products = True
+                        continue
+                    if in_products and line.strip() and not line.startswith(" "):
+                        in_products = False
+                    if not in_products:
+                        continue
+                    if match := _PRODUCT_ID_LINE.match(line):
+                        index.setdefault(match.group(1), []).append(cfg)
+        except OSError as e:
+            _LOGGER.warning("Could not index products in %s: %s", cfg, e)
+
+    _PRODUCT_INDEX = index
+    return _PRODUCT_INDEX
+
+
+def _configs_for_product_ids(product_ids) -> list[str] | None:
+    """Return config filenames that declare one of the product ids, if any."""
+    if not product_ids:
+        return None
+    index = _product_index()
+    configs: list[str] = []
+    seen: set[str] = set()
+    for product_id in product_ids:
+        for cfg in index.get(product_id, []):
+            if cfg not in seen:
+                seen.add(cfg)
+                configs.append(cfg)
+    return configs or None
+
+
 def possible_matches(dps, product_ids=None):
     """Return possible matching configs for a given set of
     dps values and product_ids."""
-    for cfg in available_configs():
+    product_configs = _configs_for_product_ids(product_ids)
+    configs = product_configs if product_configs is not None else available_configs()
+    for cfg in configs:
         parsed = TuyaDeviceConfig(cfg)
         try:
             if parsed.matches(dps, product_ids):

@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -42,6 +43,48 @@ HUB_CATEGORIES = [
     "cnwg",  # Energy gateway
     "wnykq",  # Smart IR
 ]
+
+
+def _fast_update_device_cache(manager: Manager) -> None:
+    """Populate the manager device map without per-device enrichment calls.
+
+    The SDK ``update_device_cache`` loads homes, then for every device also
+    calls ``update_device_specification`` and ``update_device_strategy_info``
+    (two HTTP round-trips each). tuya-local only needs the list payload for
+    config-flow device selection, so those calls are skipped here.
+    """
+    manager.device_map.clear()
+    t0 = time.monotonic()
+    manager.user_homes = manager.home_repository.query_homes()
+    homes_elapsed = time.monotonic() - t0
+
+    devices_elapsed = 0.0
+    for home in manager.user_homes:
+        t_home = time.monotonic()
+        response = manager.device_repository.api.get(
+            "/v1.0/m/life/ha/home/devices",
+            {"homeId": home.id},
+        )
+        devices_elapsed += time.monotonic() - t_home
+        if not response.get("success"):
+            _LOGGER.warning(
+                "Failed to list devices for home %s (%s): %s",
+                home.name,
+                home.id,
+                response,
+            )
+            continue
+        for item in response["result"]:
+            manager.device_map[item["id"]] = CustomerDevice(**item)
+
+    _LOGGER.info(
+        "Cloud device list: %d homes (%.1fs), %d devices (%.1fs), total %.1fs",
+        len(manager.user_homes),
+        homes_elapsed,
+        len(manager.device_map),
+        devices_elapsed,
+        homes_elapsed + devices_elapsed,
+    )
 
 
 class Cloud:
@@ -134,8 +177,8 @@ class Cloud:
         listener = DeviceListener(self.__hass, manager)
         manager.add_device_listener(listener)
 
-        # Get all devices from Tuya cloud
-        await self.__hass.async_add_executor_job(manager.update_device_cache)
+        # Get all devices from Tuya cloud (lightweight list; see _fast_update_device_cache)
+        await self.__hass.async_add_executor_job(_fast_update_device_cache, manager)
 
         # Register known device IDs
         cloud_devices = {}
@@ -155,7 +198,8 @@ class Cloud:
                 "product_name": device.product_name,
                 "uid": device.uid,
                 "uuid": device.uuid,
-                "support_local": device.support_local,
+                # support_local needs a per-device status API call; unused in config flow
+                "support_local": getattr(device, "support_local", False),
                 CONF_DEVICE_CID: None,
                 "version": None,
                 "is_hub": (
