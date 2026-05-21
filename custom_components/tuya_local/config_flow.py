@@ -658,7 +658,7 @@ def _protocols_to_try(config: dict, cloud_device: dict[str, Any] | None) -> list
     if cloud_device and cloud_device.get("version"):
         try:
             preferred = float(cloud_device["version"])
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             preferred = None
         if preferred in protocols:
             protocols.remove(preferred)
