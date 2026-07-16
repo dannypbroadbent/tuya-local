@@ -30,7 +30,7 @@ dev = [
   "fuzzywuzzy",
   "infrared-protocols~=2.0",
   "levenshtein",
-  "PyTurboJPEG~=1.8.0",
+  "PyTurboJPEG>=1.8,<2.6",
   "pytest-homeassistant-custom-component==0.13.331",
   "pytest",
   "pytest-asyncio",
